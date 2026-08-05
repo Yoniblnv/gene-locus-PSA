@@ -1,0 +1,6 @@
+# Optional Streamlit defaults for local runs
+[browser]
+gatherUsageStats = false
+
+[server]
+headless = false

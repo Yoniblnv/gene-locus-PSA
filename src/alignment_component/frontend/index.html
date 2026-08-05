@@ -1,0 +1,439 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Alignment click viewer</title>
+    <style>
+      :root {
+        --bg: #fafafa;
+        --ink: #1a1a1a;
+        --muted: #6b7280;
+        --gap: #b0b0b0;
+        --mid: #9ca3af;
+        --sel: #ffe08a;
+        --sel-edge: #e67e22;
+        --hover: #dbeafe;
+        --row1: #1d4ed8;
+        --row2: #047857;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        background: var(--bg);
+        color: var(--ink);
+        font-family: ui-sans-serif, system-ui, sans-serif;
+      }
+      #wrap {
+        padding: 8px 10px 14px;
+      }
+      #status {
+        font-size: 0.92rem;
+        margin-bottom: 8px;
+        padding: 8px 10px;
+        border-radius: 8px;
+        background: #fff;
+        border: 1px solid #e5e7eb;
+        display: flex;
+        gap: 10px;
+        align-items: center;
+        flex-wrap: wrap;
+      }
+      #status .chip {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        background: #111827;
+        color: #fff;
+        padding: 2px 8px;
+        border-radius: 999px;
+        font-size: 0.85rem;
+      }
+      button.clear {
+        margin-left: auto;
+        border: 1px solid #d1d5db;
+        background: #fff;
+        border-radius: 6px;
+        padding: 4px 10px;
+        cursor: pointer;
+      }
+      button.clear:hover {
+        background: #f3f4f6;
+      }
+      #hint {
+        color: var(--muted);
+        font-size: 0.85rem;
+        margin-bottom: 10px;
+      }
+      #aln {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 12.5px;
+        line-height: 1.35;
+        overflow: auto;
+        white-space: pre;
+        background: #fff;
+        border: 1px solid #e5e7eb;
+        border-radius: 8px;
+        padding: 10px;
+        max-height: 560px;
+      }
+      .block {
+        margin-bottom: 0.85rem;
+      }
+      .row {
+        display: flex;
+        align-items: baseline;
+        gap: 0;
+      }
+      .label {
+        display: inline-block;
+        min-width: 18ch;
+        max-width: 22ch;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        color: var(--muted);
+        user-select: none;
+      }
+      .num {
+        display: inline-block;
+        min-width: 6ch;
+        text-align: right;
+        color: var(--muted);
+        user-select: none;
+        margin-right: 0.6ch;
+      }
+      .num.right {
+        text-align: left;
+        margin-left: 0.6ch;
+        margin-right: 0;
+      }
+      .bases {
+        letter-spacing: 0;
+      }
+      .base {
+        cursor: pointer;
+        border-radius: 2px;
+      }
+      .base:hover {
+        background: var(--hover);
+      }
+      .base.gap {
+        color: var(--gap);
+        cursor: default;
+      }
+      .base.gap:hover {
+        background: transparent;
+      }
+      .base.in-range {
+        background: var(--sel);
+      }
+      .base.endpoint {
+        background: var(--sel);
+        box-shadow: inset 0 -2px 0 var(--sel-edge);
+        font-weight: 700;
+      }
+      .mid .label,
+      .mid .num {
+        visibility: hidden;
+      }
+      .mid .bases {
+        color: var(--mid);
+        user-select: none;
+      }
+      .seq1 .base:not(.gap) {
+        color: var(--row1);
+      }
+      .seq2 .base:not(.gap) {
+        color: var(--row2);
+      }
+    </style>
+  </head>
+  <body>
+    <div id="wrap">
+      <div id="status">
+        <span id="status-text">Click a start base on either gene row.</span>
+        <span id="chip" class="chip" style="display: none"></span>
+        <button type="button" class="clear" id="clear-btn">Clear</button>
+      </div>
+      <div id="hint">
+        Click <strong>start</strong>, then <strong>end</strong> on the same gene
+        (gaps are ignored). You can select just a few nucleotides inside a line.
+      </div>
+      <div id="aln"></div>
+    </div>
+
+    <script>
+      function sendMessageToStreamlitClient(type, data) {
+        const msg = Object.assign(
+          { isStreamlitMessage: true, type: type },
+          data
+        );
+        window.parent.postMessage(msg, "*");
+      }
+
+      const Streamlit = {
+        setComponentReady: function () {
+          sendMessageToStreamlitClient("streamlit:componentReady", {
+            apiVersion: 1,
+          });
+        },
+        setFrameHeight: function (height) {
+          sendMessageToStreamlitClient("streamlit:setFrameHeight", {
+            height: height,
+          });
+        },
+        setComponentValue: function (value) {
+          sendMessageToStreamlitClient("streamlit:setComponentValue", {
+            value: value,
+          });
+        },
+        RENDER_EVENT: "streamlit:render",
+      };
+
+      let payload = null;
+      let anchor = null; // {slot, pos, label}
+      let selection = null; // {seq_slot, start, end, bases, label}
+
+      function escapeHtml(s) {
+        return String(s)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
+      }
+
+      function truncateLabel(label, n) {
+        if (!label) return "";
+        return label.length > n ? label.slice(0, n - 1) + "…" : label;
+      }
+
+      function collectBases(slot, start, end) {
+        const a = Math.min(start, end);
+        const b = Math.max(start, end);
+        const key = slot === 1 ? "seq1" : "seq2";
+        let out = "";
+        for (const block of payload.blocks) {
+          for (const ch of block[key].chars) {
+            if (ch.p != null && ch.p >= a && ch.p <= b) out += ch.c;
+          }
+        }
+        return out;
+      }
+
+      function updateStatus() {
+        const text = document.getElementById("status-text");
+        const chip = document.getElementById("chip");
+        if (selection) {
+          text.textContent = "Selection ready — mapped in the app panel below.";
+          chip.style.display = "inline-block";
+          chip.textContent =
+            selection.label +
+            " · " +
+            selection.start +
+            "–" +
+            selection.end +
+            " · " +
+            selection.bases;
+        } else if (anchor) {
+          text.textContent =
+            "Start set at " +
+            anchor.label +
+            " · " +
+            anchor.pos +
+            ". Click an end base on the same gene.";
+          chip.style.display = "none";
+        } else {
+          text.textContent = "Click a start base on either gene row.";
+          chip.style.display = "none";
+        }
+      }
+
+      function paintSelection() {
+        document.querySelectorAll(".base").forEach((el) => {
+          el.classList.remove("in-range", "endpoint");
+        });
+        if (!selection && !anchor) return;
+
+        const slot = selection ? selection.seq_slot : anchor.slot;
+        const start = selection
+          ? Math.min(selection.start, selection.end)
+          : anchor.pos;
+        const end = selection
+          ? Math.max(selection.start, selection.end)
+          : anchor.pos;
+
+        document.querySelectorAll('.base[data-slot="' + slot + '"]').forEach((el) => {
+          const p = el.getAttribute("data-pos");
+          if (p === null || p === "") return;
+          const pos = Number(p);
+          if (pos >= start && pos <= end) el.classList.add("in-range");
+          if (pos === start || pos === end) el.classList.add("endpoint");
+        });
+      }
+
+      function emitSelection() {
+        if (!selection) {
+          Streamlit.setComponentValue(null);
+          return;
+        }
+        Streamlit.setComponentValue(selection);
+      }
+
+      function onBaseClick(ev) {
+        const el = ev.currentTarget;
+        if (el.classList.contains("gap")) return;
+        const slot = Number(el.getAttribute("data-slot"));
+        const pos = Number(el.getAttribute("data-pos"));
+        const label = el.getAttribute("data-label") || "";
+
+        if (!anchor || anchor.slot !== slot) {
+          anchor = { slot: slot, pos: pos, label: label };
+          selection = null;
+          updateStatus();
+          paintSelection();
+          // Do not emit yet — avoids a Streamlit rerun that would collapse the expander
+          return;
+        }
+
+        const start = Math.min(anchor.pos, pos);
+        const end = Math.max(anchor.pos, pos);
+        selection = {
+          seq_slot: slot,
+          start: start,
+          end: end,
+          bases: collectBases(slot, start, end),
+          label: label,
+        };
+        anchor = null;
+        updateStatus();
+        paintSelection();
+        emitSelection();
+      }
+
+      function clearSelection() {
+        anchor = null;
+        selection = null;
+        updateStatus();
+        paintSelection();
+        emitSelection();
+      }
+
+      function renderSeqRow(seq, slot, cssClass) {
+        const label = truncateLabel(seq.label, 18);
+        let basesHtml = "";
+        for (const ch of seq.chars) {
+          if (ch.p == null) {
+            basesHtml +=
+              '<span class="base gap" title="gap">' + escapeHtml(ch.c) + "</span>";
+          } else {
+            basesHtml +=
+              '<span class="base" data-slot="' +
+              slot +
+              '" data-pos="' +
+              ch.p +
+              '" data-label="' +
+              escapeHtml(seq.label) +
+              '" title="' +
+              escapeHtml(seq.label) +
+              " · " +
+              ch.p +
+              '">' +
+              escapeHtml(ch.c) +
+              "</span>";
+          }
+        }
+        return (
+          '<div class="row ' +
+          cssClass +
+          '">' +
+          '<span class="label" title="' +
+          escapeHtml(seq.label) +
+          '">' +
+          escapeHtml(label) +
+          "</span>" +
+          '<span class="num">' +
+          seq.left +
+          "</span>" +
+          '<span class="bases">' +
+          basesHtml +
+          "</span>" +
+          '<span class="num right">' +
+          seq.right +
+          "</span>" +
+          "</div>"
+        );
+      }
+
+      function renderMid(mid, widthHint) {
+        const midChars = (mid || "").split("");
+        let html = "";
+        for (const ch of midChars) {
+          html += "<span>" + escapeHtml(ch || " ") + "</span>";
+        }
+        while (html.length === 0 && widthHint > 0) {
+          html += "<span> </span>";
+          widthHint--;
+        }
+        return (
+          '<div class="row mid">' +
+          '<span class="label">.</span>' +
+          '<span class="num">0</span>' +
+          '<span class="bases">' +
+          html +
+          "</span>" +
+          '<span class="num right">0</span>' +
+          "</div>"
+        );
+      }
+
+      function render(data) {
+        payload = data || { blocks: [] };
+        const root = document.getElementById("aln");
+        if (!payload.blocks || !payload.blocks.length) {
+          root.textContent = "No alignment blocks to display.";
+          return;
+        }
+        let html = "";
+        for (const block of payload.blocks) {
+          html += '<div class="block">';
+          html += renderSeqRow(block.seq1, 1, "seq1");
+          html += renderMid(block.mid, block.seq1.chars.length);
+          html += renderSeqRow(block.seq2, 2, "seq2");
+          html += "</div>";
+        }
+        root.innerHTML = html;
+        root.querySelectorAll(".base:not(.gap)").forEach((el) => {
+          el.addEventListener("click", onBaseClick);
+        });
+        // Restore selection highlight after Streamlit remounts the iframe
+        if (
+          payload.selection &&
+          payload.selection.start != null &&
+          payload.selection.end != null
+        ) {
+          selection = payload.selection;
+          anchor = null;
+        }
+        updateStatus();
+        paintSelection();
+      }
+
+      function onRender(event) {
+        const args = event.data.args || {};
+        // New render from Streamlit — keep local selection visual if value unchanged
+        render(args.payload);
+        Streamlit.setFrameHeight(Math.min(720, document.body.scrollHeight + 24));
+      }
+
+      window.addEventListener("message", (event) => {
+        if (event.data && event.data.type === Streamlit.RENDER_EVENT) {
+          onRender(event);
+        }
+      });
+
+      document.getElementById("clear-btn").addEventListener("click", clearSelection);
+
+      Streamlit.setComponentReady();
+      Streamlit.setFrameHeight(640);
+    </script>
+  </body>
+</html>
